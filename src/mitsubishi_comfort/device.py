@@ -11,6 +11,7 @@ from typing import Any
 
 import aiohttp
 
+from ._lan import adapter_lock
 from .auth import compute_token
 from .const import (
     CRYPTO_SERIAL_MIN_BYTES,
@@ -44,7 +45,8 @@ class Device:
         self._owns_session = session is None
         # Serializes bursts so one burst's end-of-poll disconnect() can't close
         # the shared session out from under another burst that is mid-request.
-        # Created lazily on first use to bind to the running event loop.
+        # Shared by every Device for the same address, and fetched
+        # lazily on first use because it is keyed by the running event loop.
         self._burst_lock: asyncio.Lock | None = None
 
         try:
@@ -91,12 +93,15 @@ class Device:
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(
-                sock_connect=self._connect_timeout,
-                sock_read=self._response_timeout,
-            ))
+            self._session = aiohttp.ClientSession(timeout=self._request_timeout())
             self._owns_session = True
         return self._session
+
+    def _request_timeout(self) -> aiohttp.ClientTimeout:
+        return aiohttp.ClientTimeout(
+            sock_connect=self._connect_timeout,
+            sock_read=self._response_timeout,
+        )
 
     async def _fetch_sensors(self) -> list[dict]:
         """Fetch external sensor data from all slots."""
@@ -126,8 +131,9 @@ class Device:
         request.
 
         Only effective when the device owns its session: an injected
-        session's connection pool belongs to its owner, so for LAN devices
-        prefer letting each Device create its own session.
+        session's connection pool belongs to its owner, and aiohttp returns
+        a connection to that pool as soon as the response is read, so for
+        LAN devices prefer letting each Device create its own session.
         """
         if self._owns_session and self._session and not self._session.closed:
             await self._session.close()
@@ -148,13 +154,17 @@ class Device:
         When the burst ends the connection is dropped so the adapter frees
         its slot immediately instead of holding it until keep-alive expiry.
 
-        Bursts are serialized per device: a concurrent poll and command on the
-        same unit must not run at once, or one burst's closing disconnect()
-        would tear down the session the other is still using — and the adapter
+        Bursts are serialized per adapter address, across every Device
+        instance: a concurrent poll and command on the same unit must not run
+        at once, or one burst's closing disconnect() would tear down the
+        session the other is still using. Setup retries and reloads create
+        further instances for the same unit, and the adapter
         only has room for one connection anyway.
         """
         if self._burst_lock is None:
-            self._burst_lock = asyncio.Lock()
+            self._burst_lock = (
+                adapter_lock(self._address) if self._address else asyncio.Lock()
+            )
         async with self._burst_lock:
             try:
                 yield
@@ -182,9 +192,10 @@ class Device:
         and the command methods do). The burst lock, not this method, is what
         serializes access to the shared session, so a bare ``request()`` racing
         a concurrent burst on the same device can have its session closed
-        mid-flight by that burst's end-of-poll disconnect. Serialization is
-        also per-instance: distinct ``Device`` objects for one physical unit
-        are not coordinated.
+        mid-flight by that burst's end-of-poll disconnect.
+
+        The connect and response timeouts are applied per request, so they
+        hold with an injected session too.
         """
         if not self._address:
             _LOGGER.warning("Device %s: no address set", self._name)
@@ -201,7 +212,11 @@ class Device:
             try:
                 session = await self._get_session()
                 async with session.put(
-                    url, headers=headers, data=post_data, params={"m": token}
+                    url,
+                    headers=headers,
+                    data=post_data,
+                    params={"m": token},
+                    timeout=self._request_timeout(),
                 ) as resp:
                     # Decoded leniently rather than via resp.json(): the adapter
                     # echoes EEPROM strings (model names, manufacture numbers)
